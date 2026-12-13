@@ -40,6 +40,19 @@ whether the pool swap is a safe, worthwhile change.
 - Optional stats/telemetry, Codecov, and remote services are excluded.
 - Coverage is disabled in both arms (`COVERAGE_ENABLED=false`).
 
+## Measurement
+
+- Wall time: `date +%s%3N` around the janitor test-run command only.
+- Job time: the Actions API `started_at`/`completed_at` of each job (excludes queue).
+- Memory: 1 s sampler for the whole measured step, two comparable series:
+  cgroup v2 `memory.current` when the runner exposes a cgroup (with
+  `memory.max` limit and `memory.peak` if present), and aggregate RSS of every
+  process on the runner (whole process tree) via `ps -eo rss=`.
+- Test counts/parity: the JUnit report written by the shared vitest config
+  (`packages/cli/junit.xml`) plus the vitest summary in the raw log.
+- Each job records runner image/version, CPU model/count, RAM, nproc, node/pnpm
+  versions and the effective pool/`maxWorkers` in `results/runner-info.txt`.
+
 ## Safety
 
 - Orphan branch `benchmark/vitest-vmthreads`; no inherited workflows.

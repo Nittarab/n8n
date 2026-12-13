@@ -79,7 +79,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$GITHUB_WORKSPACE/results"
+          # Resolve this job's cgroup v2 directory when the runner exposes one.
           CGROUP=/sys/fs/cgroup
+          CG_REL=$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup 2>/dev/null || true)
+          if [ -n "$CG_REL" ] && [ -f "$CGROUP$CG_REL/memory.current" ]; then CGROUP="$CGROUP$CG_REL"; fi
           {
             echo "arm=$BENCH_ARM"
             echo "pool=$BENCH_POOL"
@@ -98,7 +101,8 @@ jobs:
             echo "cpu_count=$(lscpu 2>/dev/null | awk -F: '/^CPU\(s\):/{gsub(/^ +/,"",$2); print $2}')"
             echo "mem_total_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
             echo "os_release=$(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')"
-            echo "node_version=$(node --version 2>/dev/null || echo NA)"
+            echo "node_version_pre_setup=$(node --version 2>/dev/null || echo NA)"
+            echo "cgroup_path=$CGROUP"
             echo "cgroup_mem_max_bytes=$(cat $CGROUP/memory.max 2>/dev/null || echo NA)"
             echo "cgroup_mem_peak_file_present=$([ -f $CGROUP/memory.peak ] && echo yes || echo no)"
           } | tee "$GITHUB_WORKSPACE/results/runner-info.txt"
@@ -121,6 +125,8 @@ jobs:
         run: |
           echo "node=$(node --version)"
           echo "pnpm=$(pnpm --version)"
+          echo "node_version=$(node --version)" >> "$GITHUB_WORKSPACE/results/runner-info.txt"
+          echo "pnpm_version=$(pnpm --version)" >> "$GITHUB_WORKSPACE/results/runner-info.txt"
           [ "$(node --version)" = "v$NODE_VERSION" ] || { echo "node version mismatch"; exit 1; }
           [ "$(pnpm --version)" = "$PNPM_VERSION" ] || { echo "pnpm version mismatch"; exit 1; }
 
@@ -167,14 +173,19 @@ jobs:
           set -uo pipefail
           RESULT_DIR="$GITHUB_WORKSPACE/results"
           CGROUP=/sys/fs/cgroup
+          CG_REL=$(awk -F: '$1=="0" {print $3}' /proc/self/cgroup 2>/dev/null || true)
+          if [ -n "$CG_REL" ] && [ -f "$CGROUP$CG_REL/memory.current" ]; then CGROUP="$CGROUP$CG_REL"; fi
+          [ -f "$CGROUP/memory.current" ] || CGROUP=""
 
-          # Background sampler: whole-job cgroup memory every 1s during the test.
+          # Background sampler every 1s during the test, two comparable series:
+          #   col1 = cgroup memory.current (NA when no cgroup is exposed)
+          #   col2 = aggregate RSS of every process on the runner (whole process tree)
           ( while true; do
-              if [ -f "$CGROUP/memory.current" ]; then cat "$CGROUP/memory.current";
-              elif [ -f "$CGROUP/memory/memory.usage_in_bytes" ]; then cat "$CGROUP/memory/memory.usage_in_bytes";
-              else ps -eo rss= | awk '{s+=$1} END{print s*1024}'; fi
+              cg=NA; [ -n "$CGROUP" ] && cg=$(cat "$CGROUP/memory.current" 2>/dev/null || echo NA)
+              rss=$(ps -eo rss= 2>/dev/null | awk '{s+=$1} END{print s*1024}')
+              echo "$cg ${rss:-0}"
               sleep 1
-            done ) > "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null &
+            done ) > "$RESULT_DIR/mem-series.txt" 2>/dev/null &
           SAMPLER_PID=$!
 
           START_EPOCH_MS=$(date +%s%3N)
@@ -195,9 +206,12 @@ jobs:
 
           mem_max_limit=$(cat "$CGROUP/memory.max" 2>/dev/null || echo NA)
           mem_peak_job=$(cat "$CGROUP/memory.peak" 2>/dev/null || echo NA)
-          mem_sampled_peak=$(awk 'BEGIN{m=0} {if($1+0>m)m=$1+0} END{print m}' "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
-          mem_sampled_avg=$(awk '{s+=$1;n++} END{if(n)print s/n; else print 0}' "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
-          mem_samples=$(wc -l < "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
+          mem_sampled_peak=$(awk 'BEGIN{m=0} $1!="NA" && $1+0>m {m=$1+0} END{print m}' "$RESULT_DIR/mem-series.txt" 2>/dev/null || echo 0)
+          mem_sampled_avg=$(awk '$1!="NA" {s+=$1;n++} END{if(n)print s/n; else print 0}' "$RESULT_DIR/mem-series.txt" 2>/dev/null || echo 0)
+          rss_sampled_peak=$(awk 'BEGIN{m=0} $2+0>m {m=$2+0} END{print m}' "$RESULT_DIR/mem-series.txt" 2>/dev/null || echo 0)
+          rss_sampled_avg=$(awk '{s+=$2;n++} END{if(n)print s/n; else print 0}' "$RESULT_DIR/mem-series.txt" 2>/dev/null || echo 0)
+          mem_samples=$(wc -l < "$RESULT_DIR/mem-series.txt" 2>/dev/null || echo 0)
+          cg_samples=$(awk '$1!="NA"' "$RESULT_DIR/mem-series.txt" 2>/dev/null | wc -l)
           test_wall_ms=$((END_EPOCH_MS - START_EPOCH_MS))
 
           {
@@ -209,7 +223,10 @@ jobs:
             echo "cgroup_mem_peak_whole_job_bytes=$mem_peak_job"
             echo "cgroup_mem_sampled_peak_bytes=$mem_sampled_peak"
             echo "cgroup_mem_sampled_avg_bytes=$mem_sampled_avg"
-            echo "cgroup_mem_samples=$mem_samples"
+            echo "rss_sampled_peak_bytes=$rss_sampled_peak"
+            echo "rss_sampled_avg_bytes=$rss_sampled_avg"
+            echo "mem_samples=$mem_samples"
+            echo "cgroup_mem_samples=$cg_samples"
           } | tee "$RESULT_DIR/timing.txt"
 
           echo "TEST_EXIT=$TEST_EXIT" >> "$GITHUB_ENV"
