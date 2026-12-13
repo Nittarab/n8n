@@ -1,7 +1,8 @@
 # n8n CLI Unit Vitest pool benchmark (forks vs vmThreads)
 
 Benchmark harness for the n8n **CLI Unit Tests** lane (`unit-test-cli` in
-`.github/workflows/test-unit-reusable.yml`) at the immutable upstream SHA.
+`.github/workflows/test-unit-reusable.yml`) at the immutable upstream SHA,
+using the exact upstream invocation.
 
 ## Pinned source
 
@@ -11,10 +12,10 @@ Benchmark harness for the n8n **CLI Unit Tests** lane (`unit-test-cli` in
 
 ## Arms (single intentional change)
 
-| Arm | Effective pool | maxWorkers | Patch |
-|-----|----------------|------------|-------|
-| baseline | `forks` | `50%` (shared `@n8n/vitest-config/node.ts`) | none |
-| treatment | `vmThreads` | `50%` (same) | `vmthreads.patch` |
+| Arm | Effective pool | Workers | Shards | Patch |
+|-----|----------------|---------|--------|-------|
+| baseline | `forks` | `$(nproc)` (upstream override) | 1/2, 2/2 | none |
+| treatment | `vmThreads` | `$(nproc)` | 1/2, 2/2 | `vmthreads.patch` |
 
 The patch changes exactly one line in `packages/cli/vitest.config.base.ts`:
 
@@ -23,35 +24,31 @@ The patch changes exactly one line in `packages/cli/vitest.config.base.ts`:
 +		pool: 'vmThreads',
 ```
 
-`vmThreads` keeps per-test-file isolation (worker threads + vm isolate), so the
-load-bearing isolation comment in that file (mock state in the `@n8n/di`
-Container must not leak across files) still holds; this benchmark measures
-whether the pool swap is a safe, worthwhile change.
+## Upstream invocation reproduced
 
-## Deviations from the upstream `unit-test-cli` job (documented)
+- `VITEST_MAX_WORKERS="$(nproc)" node packages/quality/testing/janitor/dist/cli.js test-run --full-task=test:unit --scoped-task=test:unit:changed --filter=n8n --only --summarize`
+- `VITEST_SHARD=1/2` and `VITEST_SHARD=2/2` (one job each, in parallel)
+- `COVERAGE_ENABLED=true` (the real mode for PR/master `unit-test-cli`; merge-queue
+  runs set it false), `COVERAGE_SCOPE=all`, `VITEST_RETRY=0`,
+  `NODE_OPTIONS=--max-old-space-size=7168`
+- Fresh caches in every job (no turbo/pnpm cache is shared between jobs or arms)
+
+## Pair design
+
+One workflow run per pair. The first arm's two shard jobs run in parallel; the
+opposite arm's jobs have `needs: [first-arm]` and `if: always()`, so they start
+only after **both** first-arm shards settle, even on failure. `first_arm` is a
+dispatch input, so pairs alternate AB, BA, AB, BA, AB. Every job has a bounded
+timeout (job 30 min, test step 25 min, matching upstream's 30 min job timeout)
+and streams 1 s memory samples (`MEMSAMPLE ...`) to the job log so the memory
+trajectory survives a runner shutdown.
+
+## Deviations (documented)
 
 - Runner: `ubuntu-latest` (standard hosted 4-vCPU) replaces
-  `blacksmith-4vcpu-bmi-n8n`, per task directive.
-- The upstream job overrides the shared 50% cap with
-  `VITEST_MAX_WORKERS="$(nproc)"` and shards into 2 (`VITEST_SHARD=1..2/2`).
-  Per the task directive to keep the shared `node.ts` 50% `maxWorkers` and the
-  full lane, this harness omits both, so each arm runs the full cli unit suite
-  with `maxWorkers: '50%'` (2 workers on a 4-vCPU runner).
-- Optional stats/telemetry, Codecov, and remote services are excluded.
-- Coverage is disabled in both arms (`COVERAGE_ENABLED=false`).
-
-## Measurement
-
-- Wall time: `date +%s%3N` around the janitor test-run command only.
-- Job time: the Actions API `started_at`/`completed_at` of each job (excludes queue).
-- Memory: 1 s sampler for the whole measured step, two comparable series:
-  cgroup v2 `memory.current` when the runner exposes a cgroup (with
-  `memory.max` limit and `memory.peak` if present), and aggregate RSS of every
-  process on the runner (whole process tree) via `ps -eo rss=`.
-- Test counts/parity: the JUnit report written by the shared vitest config
-  (`packages/cli/junit.xml`) plus the vitest summary in the raw log.
-- Each job records runner image/version, CPU model/count, RAM, nproc, node/pnpm
-  versions and the effective pool/`maxWorkers` in `results/runner-info.txt`.
+  `blacksmith-4vcpu-bmi-n8n`, per task directive. Both arms use it.
+- Optional stats/telemetry, Codecov upload and remote services are excluded.
+- No github cache actions are used (fresh state in both arms).
 
 ## Safety
 
@@ -64,5 +61,7 @@ whether the pool swap is a safe, worthwhile change.
 
 ## Files
 
-- `.github/workflows/benchmark-cli-unit.yml` — the benchmark workflow.
-- `vmthreads.patch` — the single treatment patch (reviewable).
+- `.github/workflows/benchmark-cli-unit.yml` - the benchmark workflow.
+- `vmthreads.patch` - the single treatment patch (reviewable).
+- `collect-results.py` - assembles `results.json` (JUnit counts + suite list,
+  lcov totals/hash, timing, memory, runner info).

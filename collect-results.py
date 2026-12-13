@@ -3,6 +3,7 @@
 
 Usage: collect-results.py <result_dir> <src_dir>
 """
+import hashlib
 import json
 import os
 import sys
@@ -32,6 +33,42 @@ def find_junit(src_dir):
     return None
 
 
+def find_lcov(src_dir):
+    candidates = [os.path.join(src_dir, "packages", "cli", "coverage", "lcov.info")]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    for root, dirs, files in os.walk(src_dir):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", "dist", ".turbo")]
+        if "lcov.info" in files:
+            return os.path.join(root, "lcov.info")
+    return None
+
+
+def lcov_totals(path):
+    lines_found = lines_hit = 0
+    functions_found = functions_hit = 0
+    for line in open(path, encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if line.startswith("LF:"):
+            lines_found += int(line[3:] or 0)
+        elif line.startswith("LH:"):
+            lines_hit += int(line[3:] or 0)
+        elif line.startswith("FNF:"):
+            functions_found += int(line[4:] or 0)
+        elif line.startswith("FNH:"):
+            functions_hit += int(line[4:] or 0)
+    return lines_found, lines_hit, functions_found, functions_hit
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def main():
     result_dir = sys.argv[1]
     src_dir = sys.argv[2]
@@ -49,8 +86,24 @@ def main():
         res["junit_failures"] = sum(int(s.get("failures", 0)) for s in suites)
         res["junit_errors"] = sum(int(s.get("errors", 0)) for s in suites)
         res["junit_skipped"] = sum(int(s.get("skipped", 0)) for s in suites)
+        names = sorted({s.get("name", "") for s in suites})
+        with open(os.path.join(result_dir, "junit-suites.txt"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(names) + "\n")
+        res["junit_suite_names_sha256"] = hashlib.sha256("\n".join(names).encode()).hexdigest()
     else:
         res["junit_path"] = "NOT_FOUND"
+
+    lcov = find_lcov(src_dir)
+    if lcov:
+        lf, lh, fnf, fnh = lcov_totals(lcov)
+        res["lcov_path"] = lcov
+        res["lcov_lines_found"] = lf
+        res["lcov_lines_hit"] = lh
+        res["lcov_functions_found"] = fnf
+        res["lcov_functions_hit"] = fnh
+        res["lcov_sha256"] = sha256(lcov)
+    else:
+        res["lcov_path"] = "NOT_FOUND"
 
     summary = os.path.join(result_dir, "vitest-summary.txt")
     res["vitest_summary"] = open(summary, encoding="utf-8").read() if os.path.exists(summary) else ""
