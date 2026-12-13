@@ -1,0 +1,13 @@
+diff --git a/packages/cli/vitest.config.base.ts b/packages/cli/vitest.config.base.ts
+index 4921c853..55842256 100644
+--- a/packages/cli/vitest.config.base.ts
++++ b/packages/cli/vitest.config.base.ts
+@@ -113,7 +113,7 @@ export const baseConfig = mergeConfig(createVitestConfigWithDecorators(), {
+ 		// This is load-bearing: cli tests register service
+ 		// mocks into the `@n8n/di` Container (`mockInstance`), and a shared worker
+ 		// would leak that state across files.
+-		pool: 'forks',
++		pool: 'vmThreads',
+ 		globalSetup: ['./test/global-setup.ts'],
+ 		setupFiles: [
+ 			'./test/setup-test-folder.ts',

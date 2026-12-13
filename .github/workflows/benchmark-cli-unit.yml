@@ -1,0 +1,240 @@
+name: benchmark-cli-unit-vitest-pool
+
+# Benchmark harness for the n8n "CLI Unit Tests" lane (unit-test-cli job of
+# .github/workflows/test-unit-reusable.yml) at a pinned upstream SHA.
+#
+# Baseline arm  = shared @n8n/vitest-config/node.ts (pool: forks, 50% maxWorkers)
+# Treatment arm = the same, with exactly one change: packages/cli/vitest.config.base.ts
+#                 pool 'forks' -> 'vmThreads' (applied via vmthreads.patch).
+#
+# Everything else is identical between the two arms: runner, toolchain, lockfile,
+# coverage flags, test selection, preparation, and fresh (uncached) state.
+#
+# Only this workflow exists on this orphan branch. It runs on push to this exact
+# branch, or manually via workflow_dispatch (used to control the A/B pair order).
+
+on:
+  workflow_dispatch:
+    inputs:
+      pair:
+        description: 'Pair number (1..5) for bookkeeping'
+        required: false
+        default: '0'
+      order:
+        description: 'Intended arm order label for this pair (AB or BA)'
+        required: false
+        default: 'AB'
+  push:
+    branches:
+      - 'benchmark/vitest-vmthreads'
+
+# No write permissions: read-only GITHUB_TOKEN, no id-token, no contents, no packages.
+permissions: {}
+
+jobs:
+  arm:
+    name: ${{ matrix.arm }}-${{ matrix.pool }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: baseline
+            pool: forks
+            apply_patch: 'false'
+          - arm: treatment
+            pool: vmThreads
+            apply_patch: 'true'
+    env:
+      NODE_VERSION: '26.14.0'
+      PNPM_VERSION: '12.4.2'
+      BENCH_SHA: 62f9362faa80d5e1bc160641f6c78eebc75050ef
+      BENCH_ARM: ${{ matrix.arm }}
+      BENCH_POOL: ${{ matrix.pool }}
+      BENCH_PAIR: ${{ inputs.pair || '0' }}
+      BENCH_ORDER: ${{ inputs.order || 'AB' }}
+      # Mirrors the reusable workflow's NODE_OPTIONS.
+      NODE_OPTIONS: '--max-old-space-size=7168'
+      COVERAGE_ENABLED: 'false'
+    steps:
+      # --- Source & harness checkout (immutable upstream SHA; no persisted creds) ---
+      - name: Checkout benchmark harness (patch + docs)
+        uses: actions/checkout@v4
+        with:
+          ref: benchmark/vitest-vmthreads
+          path: harness
+          persist-credentials: false
+
+      - name: Checkout pinned upstream source SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BENCH_SHA }}
+          path: src
+          persist-credentials: false
+
+      # --- Record runner identity (both arms must match; recorded for the report) ---
+      - name: Record runner info
+        working-directory: src
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/results"
+          CGROUP=/sys/fs/cgroup
+          {
+            echo "arm=$BENCH_ARM"
+            echo "pool=$BENCH_POOL"
+            echo "pair=$BENCH_PAIR"
+            echo "order_label=$BENCH_ORDER"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "job_start_utc=$(date -u +%FT%T.%3NZ)"
+            echo "runner_os=$RUNNER_OS"
+            echo "runner_arch=$RUNNER_ARCH"
+            echo "runner_name=$RUNNER_NAME"
+            echo "image_os=$ImageOS"
+            echo "image_version=$ImageVersion"
+            echo "uname=$(uname -srm)"
+            echo "nproc=$(nproc)"
+            echo "cpu_model=$(lscpu 2>/dev/null | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')"
+            echo "cpu_count=$(lscpu 2>/dev/null | awk -F: '/^CPU\(s\):/{gsub(/^ +/,"",$2); print $2}')"
+            echo "mem_total_kb=$(awk '/MemTotal/{print $2}' /proc/meminfo)"
+            echo "os_release=$(grep PRETTY_NAME /etc/os-release | cut -d= -f2 | tr -d '\"')"
+            echo "node_version=$(node --version 2>/dev/null || echo NA)"
+            echo "cgroup_mem_max_bytes=$(cat $CGROUP/memory.max 2>/dev/null || echo NA)"
+            echo "cgroup_mem_peak_file_present=$([ -f $CGROUP/memory.peak ] && echo yes || echo no)"
+          } | tee "$GITHUB_WORKSPACE/results/runner-info.txt"
+
+      # --- Toolchain (matches docker-bake.hcl Node + packageManager pnpm) ---
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+          run_install: false
+
+      - name: Verify toolchain
+        working-directory: src
+        shell: bash
+        run: |
+          echo "node=$(node --version)"
+          echo "pnpm=$(pnpm --version)"
+          [ "$(node --version)" = "v$NODE_VERSION" ] || { echo "node version mismatch"; exit 1; }
+          [ "$(pnpm --version)" = "$PNPM_VERSION" ] || { echo "pnpm version mismatch"; exit 1; }
+
+      # --- Identical preparation in both arms (fresh: no benchmark cache) ---
+      - name: Install dependencies (frozen lockfile)
+        working-directory: src
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Apply treatment patch (forks -> vmThreads)
+        if: matrix.apply_patch == 'true'
+        working-directory: src
+        shell: bash
+        run: |
+          git apply --check "$GITHUB_WORKSPACE/harness/vmthreads.patch"
+          git apply "$GITHUB_WORKSPACE/harness/vmthreads.patch"
+          echo "applied vmThreads patch to packages/cli/vitest.config.base.ts"
+
+      - name: Verify effective pool
+        working-directory: src
+        shell: bash
+        run: |
+          {
+            echo "cli_base_pool=$(grep -E '^\s*pool:' packages/cli/vitest.config.base.ts | head -1 | tr -d ' ')"
+            echo "shared_node_pool=$(grep -E 'pool:' packages/@n8n/vitest-config/node.ts | head -1 | tr -d ' ')"
+            echo "shared_node_maxworkers=$(grep -E 'maxWorkers' packages/@n8n/vitest-config/node.ts | head -1 | tr -d ' ')"
+          } | tee -a "$GITHUB_WORKSPACE/results/runner-info.txt"
+
+      - name: Build project
+        working-directory: src
+        shell: bash
+        run: pnpm build
+
+      # --- The measured step: cli unit suite via janitor wrapper ---
+      # Lane selection matches unit-test-cli (--filter=n8n --only), full suite,
+      # 50% maxWorkers from shared node.ts. The upstream job additionally sets
+      # VITEST_MAX_WORKERS=$(nproc) and shards 1..2; both are intentionally omitted
+      # here per the task directive to keep the shared 50% cap and the full lane.
+      - name: Run cli unit suite (timed + memory sampled)
+        id: test
+        working-directory: src
+        shell: bash
+        run: |
+          set -uo pipefail
+          RESULT_DIR="$GITHUB_WORKSPACE/results"
+          CGROUP=/sys/fs/cgroup
+
+          # Background sampler: whole-job cgroup memory every 1s during the test.
+          ( while true; do
+              if [ -f "$CGROUP/memory.current" ]; then cat "$CGROUP/memory.current";
+              elif [ -f "$CGROUP/memory/memory.usage_in_bytes" ]; then cat "$CGROUP/memory/memory.usage_in_bytes";
+              else ps -eo rss= | awk '{s+=$1} END{print s*1024}'; fi
+              sleep 1
+            done ) > "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null &
+          SAMPLER_PID=$!
+
+          START_EPOCH_MS=$(date +%s%3N)
+          START_UTC=$(date -u +%FT%T.%3NZ)
+          set +e
+          node packages/quality/testing/janitor/dist/cli.js test-run \
+            --full-task=test:unit \
+            --scoped-task=test:unit:changed \
+            --filter=n8n --only --summarize \
+            2>&1 | tee "$RESULT_DIR/test-output.log"
+          TEST_EXIT=${PIPESTATUS[0]}
+          set -e
+          END_EPOCH_MS=$(date +%s%3N)
+          END_UTC=$(date -u +%FT%T.%3NZ)
+
+          kill "$SAMPLER_PID" 2>/dev/null || true
+          wait "$SAMPLER_PID" 2>/dev/null || true
+
+          mem_max_limit=$(cat "$CGROUP/memory.max" 2>/dev/null || echo NA)
+          mem_peak_job=$(cat "$CGROUP/memory.peak" 2>/dev/null || echo NA)
+          mem_sampled_peak=$(awk 'BEGIN{m=0} {if($1+0>m)m=$1+0} END{print m}' "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
+          mem_sampled_avg=$(awk '{s+=$1;n++} END{if(n)print s/n; else print 0}' "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
+          mem_samples=$(wc -l < "$RESULT_DIR/mem-series-bytes.txt" 2>/dev/null || echo 0)
+          test_wall_ms=$((END_EPOCH_MS - START_EPOCH_MS))
+
+          {
+            echo "test_wall_ms=$test_wall_ms"
+            echo "test_start_utc=$START_UTC"
+            echo "test_end_utc=$END_UTC"
+            echo "test_exit=$TEST_EXIT"
+            echo "cgroup_mem_max_limit_bytes=$mem_max_limit"
+            echo "cgroup_mem_peak_whole_job_bytes=$mem_peak_job"
+            echo "cgroup_mem_sampled_peak_bytes=$mem_sampled_peak"
+            echo "cgroup_mem_sampled_avg_bytes=$mem_sampled_avg"
+            echo "cgroup_mem_samples=$mem_samples"
+          } | tee "$RESULT_DIR/timing.txt"
+
+          echo "TEST_EXIT=$TEST_EXIT" >> "$GITHUB_ENV"
+          exit "$TEST_EXIT"
+
+      # --- Collect test counts + assemble results.json (runs even on failure) ---
+      - name: Collect and assemble results
+        id: collect
+        if: always()
+        working-directory: src
+        shell: bash
+        run: |
+          RESULT_DIR="$GITHUB_WORKSPACE/results"
+          echo "job_end_utc=$(date -u +%FT%T.%3NZ)" | tee -a "$RESULT_DIR/runner-info.txt"
+
+          # Vitest default reporter summary lines (raw, for the report).
+          grep -E 'Test Files|Tests |Duration|Start at|Finish at' "$RESULT_DIR/test-output.log" | tail -8 > "$RESULT_DIR/vitest-summary.txt" || true
+
+          python3 "$GITHUB_WORKSPACE/harness/collect-results.py" "$RESULT_DIR" "$PWD"
+
+      - name: Upload results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ matrix.arm }}-${{ matrix.pool }}-pair${{ inputs.pair || '0' }}-${{ github.run_id }}
+          path: ${{ github.workspace }}/results/**
+          if-no-files-found: error
+          retention-days: 30
