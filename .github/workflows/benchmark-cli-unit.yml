@@ -180,12 +180,15 @@ jobs:
           # Background sampler every 1s during the test, two comparable series:
           #   col1 = cgroup memory.current (NA when no cgroup is exposed)
           #   col2 = aggregate RSS of every process on the runner (whole process tree)
+          # Every sample is also streamed to the step log (MEMSAMPLE ...) so the
+          # memory trajectory survives even if the job is terminated.
           ( while true; do
               cg=NA; [ -n "$CGROUP" ] && cg=$(cat "$CGROUP/memory.current" 2>/dev/null || echo NA)
               rss=$(ps -eo rss= 2>/dev/null | awk '{s+=$1} END{print s*1024}')
-              echo "$cg ${rss:-0}"
+              echo "$cg ${rss:-0}" >> "$RESULT_DIR/mem-series.txt"
+              echo "MEMSAMPLE ts=$(date +%s) cg=$cg rss=${rss:-0} top=$(ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -3 | tr '\n' ';')"
               sleep 1
-            done ) > "$RESULT_DIR/mem-series.txt" 2>/dev/null &
+            done ) 2>/dev/null &
           SAMPLER_PID=$!
 
           START_EPOCH_MS=$(date +%s%3N)
